@@ -16,9 +16,12 @@
 
 terraform {
   required_providers {
+    # NOTE: pinned below 2.9.12 on purpose. 2.9.12+ hard-requires the
+    # VM.Monitor privilege, which Proxmox VE 9 removed, so provider
+    # configuration fails on PVE 9 regardless of the account's rights.
     proxmox = {
       source  = "telmate/proxmox"
-      version = ">= 2.9.14"
+      version = ">= 2.9.11, < 2.9.12"
     }
   }
 }
