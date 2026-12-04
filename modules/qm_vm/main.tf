@@ -1,27 +1,31 @@
 # Proxmox VM Module (qm_vm)
-# Provider: telmate/proxmox v2.9.x (stable)
-# Docs: https://github.com/Telmate/terraform-provider-proxmox/blob/v2.9.14/docs/resources/vm_qemu.md
+# Provider: bpg/proxmox (Proxmox VE 9.x compatible)
+# Docs: https://registry.terraform.io/providers/bpg/proxmox/latest/docs/resources/virtual_environment_vm
 #
 # Design notes:
-# * Talks to Proxmox VE API directly — no libvirt/virsh needed.
+# * Talks to the Proxmox VE API directly — no libvirt/virsh needed.
+# * Clones a cloud-init ready template, resolved by name through the API.
 # * Two networking modes supported:
 #   - DHCP (default): omit ipv4_address + ipv4_gateway; relies on external DHCP
-#     server on the bridge (vmbr0). No MAC pinning required.
-#   - Static: provide ipv4_address + ipv4_gateway; cloud-init (ipconfig0) configures
-#     the interface directly at first boot, bypassing any lease table.
-# * mac_address is OPTIONAL. When supplied it's passed through; when omitted
-#   Proxmox generates one. This drops the MAC <-> DHCP-reservation coupling.
-# * Cloud-init is native in Proxmox; configured via ipconfig0, sshkeys, ciuser,
-#   cipassword, cicustom on the VM resource. No separate cloud-init disk resource.
+#     server on the bridge (vmbr0).
+#   - Static: provide ipv4_address + ipv4_gateway; cloud-init configures the
+#     interface directly at first boot, bypassing any lease table.
+# * mac_address is OPTIONAL. When supplied it is passed through; when omitted
+#   Proxmox generates one.
+# * Cloud-init user-data is uploaded as a Proxmox snippet and referenced via
+#   initialization.user_data_file_id, so the guest gets the full AstroLumina
+#   bootstrap (user, SSH key, environment file, Tailscale, split DNS) without
+#   out-of-band file copies.
+# * The QEMU guest agent is installed by cloud-init; agent IP waits are disabled
+#   because every VM has a known static address.
 
 terraform {
+  required_version = ">= 1.6"
+
   required_providers {
-    # NOTE: pinned below 2.9.12 on purpose. 2.9.12+ hard-requires the
-    # VM.Monitor privilege, which Proxmox VE 9 removed, so provider
-    # configuration fails on PVE 9 regardless of the account's rights.
     proxmox = {
-      source  = "telmate/proxmox"
-      version = ">= 2.9.11, < 2.9.12"
+      source  = "bpg/proxmox"
+      version = ">= 0.125.1, < 1.0"
     }
   }
 }
@@ -33,24 +37,33 @@ locals {
 
   ssh_pub_key_line = trim(var.ssh_pub_key, " \n\r\t")
 
-  # Build ipconfig0 for Proxmox cloud-init.
-  # Static mode: ip=<addr>/<prefix>,gw=<gateway>
-  # DHCP mode:   ip=dhcp
-  ipconfig0 = var.ipv4_address != "" ? "ip=${var.ipv4_address},gw=${var.ipv4_gateway}" : "ip=dhcp"
+  use_dhcp = var.ipv4_address == ""
 
-  # SSH keys passed to cloud-init (proxmox expects them as a multi-line string)
-  sshkeys = local.ssh_pub_key_line
+  # Proxmox tags must match [a-z0-9_][a-z0-9_+.-]*. Sanitize the label pairs
+  # instead of forwarding arbitrary caller input to the API.
+  vm_tags = distinct(concat(
+    ["astrolumina"],
+    [for k, v in local.common_labels : replace(lower("${k}-${v}"), "/[^a-z0-9_.+-]/", "-")],
+  ))
 
-  # User-data for cloud-init (rendered via templatefile or inline if using cicustom).
-  # We use the built-in cloud-init params (ipconfig0, sshkeys, ciuser, cipassword)
-  # for the common case, and inject full user-data via cicustom if tailscale/dnsmasq
-  # custom config is needed.
+  resolved_ip = var.ipv4_address != "" ? split("/", var.ipv4_address)[0] : try(
+    [for ip in flatten(proxmox_virtual_environment_vm.this.ipv4_addresses) : ip if !startswith(ip, "127.")][0],
+    "pending",
+  )
+
+  # Cloud-init user-data. Kept inline so the snippet resource has no local file
+  # dependency and the whole VM definition stays in one place.
   user_data = <<-EOF
 #cloud-config
+package_update: true
+package_upgrade: true
+packages:
+  - qemu-guest-agent
+
 users:
   - name: ${var.ssh_username}
     sudo: ALL=(ALL) NOPASSWD:ALL
-    groups: users, admin, sudo
+    groups: [adm, sudo]
     home: /home/${var.ssh_username}
     shell: /bin/bash
     ssh_authorized_keys:
@@ -111,10 +124,11 @@ write_files:
 %{endif}
 
 runcmd:
+%{if var.ssh_password != ""}
   - echo '${var.ssh_username}:${var.ssh_password}' | chpasswd
-  - systemctl enable ssh
-  - systemctl start ssh
-  - apt update && apt upgrade -y
+%{endif}
+  - systemctl enable --now ssh
+  - systemctl enable --now qemu-guest-agent
 %{if var.tailscale_auth_key != ""}
   - curl -fsSL https://tailscale.com/install.sh | sh
   - tailscale up --authkey='${var.tailscale_auth_key}' --hostname=${var.vm_name} --accept-dns
@@ -124,162 +138,124 @@ runcmd:
   - /usr/local/sbin/tailnet-dns-apply.sh ${var.project_dns}
 %{endif}
 EOF
-
-  # Write user-data to a local file
 }
 
-# Write cloud-init user-data to a local file
-resource "local_file" "cloud_init_user_data" {
-  content  = local.user_data
-  filename = "${path.module}/.user_data_${var.vm_name}.yml"
+# Resolve the template name to its VMID. bpg/proxmox clone blocks require a
+# numeric vm_id; this keeps the caller contract name-based and avoids hardcoded
+# 9000/9001 template IDs.
+data "proxmox_virtual_environment_vms" "template" {
+  node_name = var.pm_node
+
+  filter {
+    name   = "name"
+    values = [var.pm_template]
+  }
+
+  filter {
+    name   = "template"
+    values = ["true"]
+  }
 }
 
 # ============================================================
-# VM definition (proxmox_vm_qemu)
+# Cloud-init snippet
 # ============================================================
-resource "proxmox_vm_qemu" "this" {
+resource "proxmox_virtual_environment_file" "user_data" {
+  content_type = "snippets"
+  datastore_id = var.pm_storage
+  node_name    = var.pm_node
+
+  source_raw {
+    data      = local.user_data
+    file_name = "user_data_${var.vm_name}.yml"
+  }
+}
+
+# ============================================================
+# VM definition
+# ============================================================
+resource "proxmox_virtual_environment_vm" "this" {
   name        = var.vm_name
-  target_node = var.pm_node
-  vmid        = 0 # auto-assign
-
-  desc = <<-EOF
+  description = <<-EOF
 AstroLumina RKE2 ${var.environment} node — generated by modules/qm_vm
 Environment : ${var.environment}
 Tags        : ${join(", ", [for k, v in local.common_labels : "${k}=${v}"])}
 EOF
 
-  # Compute / memory
-  cores   = var.vcpu
-  sockets = 1
-  cpu     = "host"
-  memory  = var.memory_mb
+  node_name       = var.pm_node
+  tags            = local.vm_tags
+  started         = var.running
+  on_boot         = var.running
+  stop_on_destroy = true
+  scsi_hardware   = "virtio-scsi-single"
+  boot_order      = ["scsi0"]
 
-  # Disks — clone from a cloud-init ready template
-  clone      = var.pm_template
-  full_clone = true
-  disk_gb    = var.disk_gb
-  scsihw     = "virtio-scsi-single"
-  bootdisk   = "scsi0"
+  # The guest agent is installed by cloud-init. IP waits are disabled because
+  # the module always knows the static address (or deliberately leaves DHCP
+  # addressing to the network) and waiting would only slow down apply.
+  agent {
+    enabled = true
+    timeout = "5m"
 
-  # Cloud-init configuration (built-in)
-  os_type    = "cloud-init"
-  ipconfig0  = local.ipconfig0
-  sshkeys    = local.sshkeys
-  ciuser     = var.ssh_username
-  cipassword = var.ssh_password != "" ? var.ssh_password : null
-
-  # Custom user-data via cicustom (uploaded to snippets)
-  # This is optional — only used when we need the full user-data (tailscale, dnsmasq, etc.)
-  cicustom = (var.tailscale_auth_key != "" || var.project_dns != "") ? "user=local:snippets/user_data_${var.vm_name}.yml" : null
-
-  # Where to store the generated cloud-init ISO
-  cloudinit_cdrom_storage = var.pm_storage
-
-  # Network
-  network {
-    model     = "virtio"
-    bridge    = var.pm_network_bridge
-    macaddr   = var.mac_address != "" ? var.mac_address : null
-    firewall  = false
-    link_down = false
+    wait_for_ip {
+      disabled = true
+    }
   }
 
-  # Boot order
-  boot = "order=scsi0;ide2"
+  clone {
+    vm_id = try(data.proxmox_virtual_environment_vms.template.vms[0].vm_id, 0)
+    full  = true
+  }
 
-  # Start immediately
-  onboot = var.running
+  cpu {
+    cores   = var.vcpu
+    sockets = 1
+    type    = "host"
+  }
 
-  # Timeouts
-  timeouts {
-    create = "30m"
-    update = "10m"
-    delete = "10m"
+  memory {
+    dedicated = var.memory_mb
+  }
+
+  # Resize the cloned template disk. The template disk is qcow2 on a dir
+  # storage, so the format is pinned to avoid an unnecessary conversion.
+  disk {
+    datastore_id = var.pm_storage
+    interface    = "scsi0"
+    size         = var.disk_gb
+    file_format  = "qcow2"
+  }
+
+  initialization {
+    datastore_id = var.pm_storage
+    interface    = "ide2"
+    upgrade      = false
+
+    ip_config {
+      ipv4 {
+        address = local.use_dhcp ? "dhcp" : var.ipv4_address
+        gateway = local.use_dhcp ? null : var.ipv4_gateway
+      }
+    }
+
+    dns {
+      servers = [for s in split(",", var.nameservers) : trimspace(s) if trimspace(s) != ""]
+    }
+
+    user_data_file_id = proxmox_virtual_environment_file.user_data.id
+  }
+
+  network_device {
+    bridge      = var.pm_network_bridge
+    model       = "virtio"
+    mac_address = var.mac_address != "" ? var.mac_address : null
+    firewall    = false
   }
 
   lifecycle {
-    ignore_changes = [
-      tags,
-    ]
+    precondition {
+      condition     = length(data.proxmox_virtual_environment_vms.template.vms) == 1
+      error_message = "Expected exactly one template named '${var.pm_template}' on node '${var.pm_node}', found ${length(data.proxmox_virtual_environment_vms.template.vms)}. Create it with: ./tf.sh remote <env> --ubuntu-version=<version> init-pve --auto-create-template"
+    }
   }
-}
-
-# ============================================================
-# Upload user-data to Proxmox snippets storage
-# ============================================================
-# This requires SSH access to the Proxmox node to copy the file to /var/lib/vz/snippets/
-# The null_resource uses a file provisioner over SSH.
-resource "null_resource" "upload_user_data" {
-  # Only upload when we have custom user-data (tailscale/dnsmasq)
-  count = (var.tailscale_auth_key != "" || var.project_dns != "") ? 1 : 0
-
-  connection {
-    type     = "ssh"
-    host     = replace(replace(var.pm_api_url, "https://", ""), ":8006/", "")
-    user     = var.pm_ssh_user
-    password = var.pm_password
-    # Alternatively use SSH key if configured
-  }
-
-  provisioner "file" {
-    source      = local_file.cloud_init_user_data.filename
-    destination = "/var/lib/vz/snippets/user_data_${var.vm_name}.yml"
-  }
-
-  depends_on = [local_file.cloud_init_user_data]
-}
-
-locals {
-  # Prefer explicit static IP when provided; otherwise show "pending" since
-  # the data source proxmox_vm_qemu is not available in telmate/proxmox v2.9.
-  # The actual IP can be obtained from Proxmox API/guest agent after boot.
-  resolved_ip = var.ipv4_address != "" ? split("/", var.ipv4_address)[0] : "pending"
-}
-
-# ============================================================
-# Outputs
-# ============================================================
-output "vm_id" {
-  description = "Proxmox VM ID"
-  value       = proxmox_vm_qemu.this.id
-}
-
-output "vm_name" {
-  description = "VM name"
-  value       = var.vm_name
-}
-
-output "ip_address" {
-  description = "Primary IPv4 address of the VM"
-  value       = local.resolved_ip
-}
-
-output "vcpu" {
-  description = "Number of CPUs"
-  value       = var.vcpu
-}
-
-output "memory_mb" {
-  description = "Memory in MB"
-  value       = var.memory_mb
-}
-
-output "disk_gb" {
-  description = "Disk size in GB"
-  value       = var.disk_gb
-}
-
-output "environment" {
-  description = "Deployment environment this VM belongs to"
-  value       = var.environment
-}
-
-output "labels" {
-  description = "Effective env/role/cluster labels (caller tags merged with Environment)"
-  value       = local.common_labels
-}
-
-output "mac_address" {
-  description = "Effective MAC address (auto-generated when not supplied)"
-  value       = proxmox_vm_qemu.this.network[0].macaddr
 }
