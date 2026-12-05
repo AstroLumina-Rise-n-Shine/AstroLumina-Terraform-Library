@@ -68,18 +68,13 @@ variable "tags" {
 # -------------------------------------------------------
 # Proxmox infrastructure pointers
 # -------------------------------------------------------
-variable "pm_api_url" {
-  description = "Proxmox VE API endpoint (e.g. https://192.168.100.22:8006)"
-  type        = string
-}
-
 variable "pm_node" {
   description = "Proxmox node name where the VM will be created"
   type        = string
 }
 
 variable "pm_storage" {
-  description = "Proxmox storage pool for disks and cloud-init ISO (default: local)"
+  description = "Proxmox storage pool for the VM disk, cloud-init drive and snippets (default: local)"
   type        = string
   default     = "local"
 }
@@ -90,24 +85,11 @@ variable "pm_network_bridge" {
   default     = "vmbr0"
 }
 
-variable "pm_ssh_user" {
-  description = "SSH user on the Proxmox node (for uploading cloud-init snippet via null_resource)"
-  type        = string
-  default     = "root"
-}
-
-variable "pm_password" {
-  description = "Password for the Proxmox SSH user (for null_resource file upload). Optional if using SSH keys."
-  type        = string
-  default     = ""
-  sensitive   = true
-}
-
 # -------------------------------------------------------
 # Base image / clone source
 # -------------------------------------------------------
 variable "pm_template" {
-  description = "Name of the cloud-init ready VM template to clone (must exist on the Proxmox node)"
+  description = "Name of the cloud-init ready VM template to clone (resolved to a VMID via the Proxmox API)"
   type        = string
   default     = "ubuntu-24.04-cloudinit-template"
 }
