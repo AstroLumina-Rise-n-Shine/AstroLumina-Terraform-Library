@@ -95,7 +95,12 @@ jobs:
             echo "new_tag=false" >> "$GITHUB_OUTPUT"
             echo "HEAD already tagged $existing -- reusing, no new version."
           else
-            latest=$(git describe --tags --abbrev=0 2>/dev/null | sed 's/^v//' || echo "")
+            # Use the highest semver tag present in the repository, not
+            # `git describe` (which only sees tags reachable from HEAD).
+            # A release tag created before a squash-merge points at the
+            # pre-merge commit and is invisible to describe, so the next
+            # bump collides with an already-pushed tag and fails the job.
+            latest=$(git tag --list | grep -E '^[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -n 1)
             if [ -z "$latest" ]; then
               new_version="1.0.0"
               echo "No previous tag -- cutting first release 1.0.0."
