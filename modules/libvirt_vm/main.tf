@@ -16,6 +16,30 @@ locals {
   common_labels = merge(var.tags, {
     Environment = var.environment
   })
+
+  # Static networking must travel as a dedicated NoCloud `network-config`
+  # file, not as a `network:` key inside user-data: when the datasource
+  # supplies a network config (NoCloud's DHCP fallback), cloud-init ignores
+  # the user-data key and the guest keeps the DHCP address instead of the
+  # one pinned in Terraform. Matching by driver (not by kernel-assigned
+  # name) keeps it valid for enp1s0, enp2s0 or ens3 alike.
+  network_config = var.ipv4_address != "" && var.ipv4_gateway != "" ? local.static_network_config : null
+
+  static_network_config = <<-EOF
+version: 2
+ethernets:
+  uplink:
+    match:
+      driver: virtio_net
+    dhcp4: no
+    addresses:
+      - ${var.ipv4_address}
+    routes:
+      - to: default
+        via: ${var.ipv4_gateway}
+    nameservers:
+      addresses: [${join(", ", split(",", var.nameservers))}]
+EOF
 }
 
 # ============================================================
@@ -24,24 +48,10 @@ locals {
 resource "libvirt_cloudinit_disk" "this" {
   name = "${var.vm_name}-cloudinit"
 
+  network_config = local.network_config
+
   user_data = <<-EOF
 #cloud-config
-%{if var.ipv4_address != "" && var.ipv4_gateway != ""}
-network:
-  version: 2
-  ethernets:
-    enp1s0:
-      match:
-        name: "enp1s0"
-      dhcp4: no
-      addresses:
-        - ${var.ipv4_address}
-      routes:
-        - to: default
-          via: ${var.ipv4_gateway}
-      nameservers:
-        addresses: [${join(", ", split(",", var.nameservers))}]
-%{endif}
 users:
   - name: ${var.ssh_username}
     sudo: ALL=(ALL) NOPASSWD:ALL
